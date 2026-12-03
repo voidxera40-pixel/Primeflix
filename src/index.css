@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #08080a;
+    color: #ffffff;
+    overflow-x: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  input,
+  textarea,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+}
+
+@media print {
+  html,
+  body {
+    display: none !important;
+  }
+}
+
+.font-display-brand {
+  font-family: 'Bebas Neue', 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: 0.04em;
+}
+
+.font-mono-id {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+/* Hide scrollbars cleanly for horizontal shelves */
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Giant outlined ranking numbers (Top on primeflix) */
+.rank-number-outline {
+  font-family: 'Bebas Neue', sans-serif;
+  -webkit-text-stroke: 2px rgba(255, 255, 255, 0.35);
+  color: rgba(12, 12, 16, 0.9);
+  line-height: 0.85;
+  user-select: none;
+}
+
+/* Strictly unidirectional Left -> Right light sweep across full container width (never reverses) */
+@keyframes prime-beam-ltr {
+  0% {
+    transform: translateX(-85%);
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(85%);
+    opacity: 0;
+  }
+}
+
+@keyframes prime-sheen-ltr {
+  0% {
+    transform: translateX(-100%) skewX(-16deg);
+    opacity: 0;
+  }
+  14% {
+    opacity: 1;
+  }
+  84% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateX(100%) skewX(-16deg);
+    opacity: 0;
+  }
+}
+
+.prime-beam-ltr {
+  animation: prime-beam-ltr 3.2s cubic-bezier(0.25, 0.46, 0.45, 0.94) infinite;
+  will-change: transform, opacity;
+}
+
+.prime-sheen-ltr {
+  animation: prime-sheen-ltr 4.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes prime-drift-up {
+  0% {
+    transform: translateY(0%);
+  }
+  100% {
+    transform: translateY(-50%);
+  }
+}
+
+@keyframes prime-drift-down {
+  0% {
+    transform: translateY(-50%);
+  }
+  100% {
+    transform: translateY(0%);
+  }
+}
+
+.prime-drift-up {
+  animation: prime-drift-up 42s linear infinite;
+  will-change: transform;
+}
+
+.prime-drift-down {
+  animation: prime-drift-down 46s linear infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prime-beam-ltr,
+  .prime-sheen-ltr,
+  .prime-drift-up,
+  .prime-drift-down {
+    animation: none;
+  }
+  .prime-beam-ltr,
+  .prime-sheen-ltr {
+    opacity: 0;
+  }
+}

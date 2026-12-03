@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Nexus Stream Clone",
+  "description": "A high-performance entertainment portal featuring seamless video streaming, integrated ad-blocking, and synchronized API functionality for all subdomains.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

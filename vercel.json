@@ -1,0 +1,32 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "src/data/sonyCatalog.json",
+      "maxDuration": 30
+    }
+  },
+  "headers": [
+    {
+      "source": "/((?!robots\\.txt|ai\\.txt).*)",
+      "headers": [
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow, noai, noimageai, noarchive, nosnippet" },
+        { "key": "TDM-Reservation", "value": "1" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" }
+      ]
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+dist-apks/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/www/
+android/app/src/main/assets/sonyCatalog.json

@@ -1,0 +1,10 @@
+# Machine-Readable AI & Cloning Opt-Out Policy (PRIMEFLIX)
+# Reservation: All automated copying, UI cloning, scraping, and AI ingestion are prohibited.
+
+User-Agent: *
+Allow: no
+AI-Train: disallow
+AI-Input: disallow
+AI-Clone: disallow
+Scraping: disallow
+TDM-Reservation: 1

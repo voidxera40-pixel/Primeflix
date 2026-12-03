@@ -1,0 +1,114 @@
+name: Build Android Apps (Netflix, Spotify, PrimeAnime, PRIMEFLIX)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: "Optional live backend HTTPS URL (leave blank for standalone built-in mode)"
+        required: false
+        default: ""
+
+jobs:
+  build-apks:
+    name: Build Netflix, Spotify, PrimeAnime & PRIMEFLIX APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies & build web UI
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Bundle web UI & Sony catalog into Android assets
+        shell: bash
+        run: |
+          rm -rf android/app/src/main/assets/www
+          mkdir -p android/app/src/main/assets/www
+          cp -r dist/. android/app/src/main/assets/www/
+          if [ -d android/app/src/main/assets/www/assets/aistudio ]; then
+            find android/app/src/main/assets/www/assets/aistudio -type f \
+              ! -name 'images_bceceb72.jpeg' \
+              ! -name 'spotify_clean.png' \
+              ! -name 'IMG_20261122_170428_613_eeb4005f.jpg' \
+              -delete
+          fi
+          cp src/data/sonyCatalog.json android/app/src/main/assets/sonyCatalog.json
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Accept Android SDK Licenses & Prepare SDK 35
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$SDK_ROOT/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" >> "$SDK_ROOT/licenses/android-sdk-license"
+          printf "\n8933bad161af4178b1185d1a37fbf41ea5269c55" >> "$SDK_ROOT/licenses/android-sdk-license"
+          printf "\nd56f5187479451eabf01fb78af6dfcb131a6481e" >> "$SDK_ROOT/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd" >> "$SDK_ROOT/licenses/android-sdk-preview-license"
+          SDK_MGR=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDK_MGR" ]; then
+            { yes 2>/dev/null || true; } | "$SDK_MGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+            { yes 2>/dev/null || true; } | "$SDK_MGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Resolve APP_BASE_URL
+        id: config
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.app_url }}" ]; then
+            echo "url=${{ github.event.inputs.app_url }}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ vars.APP_BASE_URL }}" ]; then
+            echo "url=${{ vars.APP_BASE_URL }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "url=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build All 4 Android APKs
+        working-directory: android
+        env:
+          APP_BASE_URL: ${{ steps.config.outputs.url }}
+        run: |
+          gradle --no-daemon --stacktrace \
+            assembleNetflixDebug \
+            assembleSpotifyDebug \
+            assemblePrimeanimeDebug \
+            assemblePrimeflixDebug
+
+      - name: Package Named APKs
+        shell: bash
+        run: |
+          mkdir -p dist-apks
+          cp android/app/build/outputs/apk/netflix/debug/app-netflix-debug.apk dist-apks/Netflix.apk
+          cp android/app/build/outputs/apk/spotify/debug/app-spotify-debug.apk dist-apks/Spotify.apk
+          cp android/app/build/outputs/apk/primeanime/debug/app-primeanime-debug.apk dist-apks/PrimeAnime.apk
+          cp android/app/build/outputs/apk/primeflix/debug/app-primeflix-debug.apk dist-apks/PRIMEFLIX.apk
+          ls -lh dist-apks
+
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: PRIMEFLIX-Android-Apps
+          path: dist-apks/*.apk
+          retention-days: 30
