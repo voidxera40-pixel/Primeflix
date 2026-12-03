@@ -22,6 +22,8 @@ export function isAuthorizedClientHost(rawHost: string): boolean {
   if (!host) return false;
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
   if (
+    host === 'primeverse.eu.cc' ||
+    host.endsWith('.primeverse.eu.cc') ||
     host === 'primeflixxo.vercel.app' ||
     host.endsWith('.primeflixxo.vercel.app') ||
     /^primeflixxo-[a-z0-9-]+\.vercel\.app$/i.test(host)

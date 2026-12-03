@@ -221,21 +221,19 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
   const [siteKey, setSiteKey] = useState<string>(
     String(import.meta.env.VITE_TURNSTILE_SITE_KEY || DEFAULT_TURNSTILE_SITE_KEY).trim()
   );
-  const [turnstileEnabled, setTurnstileEnabled] = useState<boolean>(false);
   const [challengeToken, setChallengeToken] = useState<string>('');
+  const [cfToken, setCfToken] = useState<string>('');
   const [checking, setChecking] = useState<boolean>(false);
   const [passedSuccess, setPassedSuccess] = useState<boolean>(false);
-  const [fallbackReady, setFallbackReady] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [recheckTrigger, setRecheckTrigger] = useState<number>(0);
 
   const widgetContainerRef = useRef<HTMLDivElement>(null);
   const widgetIdRef = useRef<string | null>(null);
-  const turnstileEnabledRef = useRef(turnstileEnabled);
-  turnstileEnabledRef.current = turnstileEnabled;
   const challengeRef = useRef(challengeToken);
   challengeRef.current = challengeToken;
-  const hasTurnstileCallbackRef = useRef(false);
+  const cfTokenRef = useRef(cfToken);
+  cfTokenRef.current = cfToken;
   const completingRef = useRef(false);
 
   const isSectionMode = entryVerified && pendingSection !== null;
@@ -261,7 +259,6 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
 
       window.setTimeout(() => {
         setPassedSuccess(false);
-        setFallbackReady(false);
         completingRef.current = false;
         if (wasEntryPending) {
           callbacksRef.current.onEntryVerified();
@@ -281,6 +278,14 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
       wasEntryPending: boolean,
       userInteracted = false
     ) => {
+      if (!userInteracted) {
+        setErrorMsg('Please tap the verify button to confirm.');
+        return;
+      }
+      if (!turnstileToken) {
+        setErrorMsg('Complete the Cloudflare verification widget above first.');
+        return;
+      }
       setChecking(true);
       setErrorMsg('');
       try {
@@ -294,7 +299,7 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
             'X-Requested-With': 'PRIMEFLIX-WebClient',
           },
           body: JSON.stringify({
-            ...(turnstileToken ? { token: turnstileToken } : {}),
+            token: turnstileToken,
             ...(currentChallenge ? { challenge: currentChallenge } : {}),
             ...(powNonce ? { powNonce } : {}),
             ...(sectionToSend ? { section: sectionToSend } : {}),
@@ -324,12 +329,15 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
           setErrorMsg(
             data?.error || 'Security verification failed. Please retry the check.'
           );
-          if (widgetIdRef.current && window.turnstile) {
-            window.turnstile.reset(widgetIdRef.current);
-          }
+          cfTokenRef.current = '';
+          setCfToken('');
+          setRecheckTrigger((n) => n + 1);
         }
       } catch {
         setErrorMsg('Connection interrupted during verification. Please retry.');
+        cfTokenRef.current = '';
+        setCfToken('');
+        setRecheckTrigger((n) => n + 1);
       } finally {
         setChecking(false);
       }
@@ -341,8 +349,9 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
     const handleRequire = () => {
       setShieldToken('');
       setSectionToken('');
+      cfTokenRef.current = '';
+      setCfToken('');
       setErrorMsg('');
-      setFallbackReady(false);
       setRecheckTrigger((n) => n + 1);
     };
     window.addEventListener('pf:require-turnstile', handleRequire);
@@ -354,9 +363,9 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
 
     let cancelled = false;
     completingRef.current = false;
-    hasTurnstileCallbackRef.current = false;
+    cfTokenRef.current = '';
+    setCfToken('');
     setPassedSuccess(false);
-    setFallbackReady(false);
     setErrorMsg('');
 
     const sectionSnapshot = effectiveVerifySection;
@@ -386,13 +395,14 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
         theme: 'dark',
         appearance: 'always',
         callback: (token: string) => {
-          hasTurnstileCallbackRef.current = true;
-          if (!cancelled) {
-            void verifyWithServer(token, sectionSnapshot, entryWasPending, true);
-          }
+          if (cancelled) return;
+          cfTokenRef.current = token;
+          setCfToken(token);
+          setErrorMsg('');
         },
         'expired-callback': () => {
-          hasTurnstileCallbackRef.current = false;
+          cfTokenRef.current = '';
+          setCfToken('');
           setShieldToken('');
           if (widgetIdRef.current && window.turnstile) {
             window.turnstile.reset(widgetIdRef.current);
@@ -400,11 +410,9 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
         },
         'error-callback': () => {
           if (cancelled) return;
-          if (!turnstileEnabledRef.current) {
-            setFallbackReady(true);
-          } else {
-            setErrorMsg('Cloudflare security check could not complete. Tap Retry Check.');
-          }
+          cfTokenRef.current = '';
+          setCfToken('');
+          setErrorMsg('Cloudflare security check could not complete. Tap Retry Check.');
         },
       });
     };
@@ -431,11 +439,7 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
       };
       script.onerror = () => {
         if (cancelled) return;
-        if (!turnstileEnabledRef.current) {
-          setFallbackReady(true);
-        } else {
-          setErrorMsg('Cloudflare security script blocked. Disable ad-blockers and retry.');
-        }
+        setErrorMsg('Cloudflare security script blocked. Disable ad-blockers and retry.');
       };
       document.head.appendChild(script);
     };
@@ -462,8 +466,6 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
           setChallengeToken(String(data.challenge));
           challengeRef.current = String(data.challenge);
         }
-        setTurnstileEnabled(Boolean(data?.turnstileEnabled));
-        turnstileEnabledRef.current = Boolean(data?.turnstileEnabled);
         loadScriptAndMount();
       })
       .catch(() => {
@@ -472,19 +474,8 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
         }
       });
 
-    // Never stick indefinitely on a spinning Cloudflare iframe
-    const slowTimer = window.setTimeout(() => {
-      if (cancelled || hasTurnstileCallbackRef.current) return;
-      if (!turnstileEnabledRef.current) {
-        setFallbackReady(true);
-      } else {
-        setErrorMsg('Verification is taking longer than expected. Tap Retry Check.');
-      }
-    }, 2800);
-
     return () => {
       cancelled = true;
-      window.clearTimeout(slowTimer);
       cleanupWidget();
     };
   }, [
@@ -493,7 +484,6 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
     entryVerified,
     recheckTrigger,
     siteKey,
-    verifyWithServer,
   ]);
 
   if (!isGateActive) return null;
@@ -578,31 +568,46 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
                 className="min-h-[68px] flex items-center justify-center w-full"
               />
 
-              {fallbackReady && !turnstileEnabled && (
-                <button
-                  type="button"
-                  disabled={checking}
-                  onClick={() =>
-                    void verifyWithServer(undefined, effectiveVerifySection, !entryVerified, true)
-                  }
-                  className="w-full min-h-[46px] px-5 py-2.5 rounded-xl text-sm font-semibold text-white transition-transform active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  style={{ backgroundColor: theme.accentHex }}
-                >
-                  {checking ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Verifying browser...</span>
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>
-                        {isSectionMode ? `Verify & Open ${theme.label}` : 'Verify & Enter PRIMEFLIX'}
-                      </span>
-                    </>
-                  )}
-                </button>
+              {cfToken && (
+                <p className="text-xs font-medium text-emerald-400 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Cloudflare Turnstile passed — tap below to continue</span>
+                </p>
               )}
+
+              <button
+                type="button"
+                disabled={checking || !cfToken}
+                onClick={() =>
+                  void verifyWithServer(
+                    cfTokenRef.current || undefined,
+                    effectiveVerifySection,
+                    !entryVerified,
+                    true
+                  )
+                }
+                className="w-full min-h-[46px] px-5 py-2.5 rounded-xl text-sm font-semibold text-white transition-all active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                style={{ backgroundColor: theme.accentHex }}
+              >
+                {checking ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying browser...</span>
+                  </>
+                ) : cfToken ? (
+                  <>
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>
+                      {isSectionMode ? `Verify & Open ${theme.label}` : 'Verify & Enter PRIMEFLIX'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" />
+                    <span>Complete Cloudflare Check Above</span>
+                  </>
+                )}
+              </button>
 
               {errorMsg && (
                 <div className="w-full space-y-3 pt-1">
@@ -611,11 +616,9 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
                     type="button"
                     onClick={() => {
                       setErrorMsg('');
-                      if (widgetIdRef.current && window.turnstile) {
-                        window.turnstile.reset(widgetIdRef.current);
-                      } else {
-                        setRecheckTrigger((n) => n + 1);
-                      }
+                      cfTokenRef.current = '';
+                      setCfToken('');
+                      setRecheckTrigger((n) => n + 1);
                     }}
                     className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2 rounded-xl bg-white text-black text-xs font-bold hover:bg-neutral-200 transition-colors cursor-pointer"
                   >

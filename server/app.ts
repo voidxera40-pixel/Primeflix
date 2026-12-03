@@ -130,6 +130,8 @@ function isAuthorizedDeploymentHost(rawHost: string): boolean {
   if (!host) return false;
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
   if (
+    host === 'primeverse.eu.cc' ||
+    host.endsWith('.primeverse.eu.cc') ||
     host === 'primeflixxo.vercel.app' ||
     host.endsWith('.primeflixxo.vercel.app') ||
     /^primeflixxo-[a-z0-9-]+\.vercel\.app$/i.test(host)
@@ -150,6 +152,10 @@ function isAuthorizedDeploymentHost(rawHost: string): boolean {
     }
   }
   return false;
+}
+
+function isValidTurnstileTokenFormat(token: string): boolean {
+  return /^[01]\.[A-Za-z0-9_.-]{40,4096}$/.test(token);
 }
 
 function issueSessionCookieIfMissing(req: express.Request, res: express.Response): void {
@@ -406,6 +412,10 @@ app.use((req, res, next) => {
   res.setHeader('X-DNS-Prefetch-Control', 'off');
   res.setHeader('TDM-Reservation', '1');
 
+  if (req.originalUrl && req.originalUrl.length > 2048) {
+    return res.status(414).type('text/plain').send('URI Too Long');
+  }
+
   const lowerPath = req.path.toLowerCase();
   if (lowerPath !== '/robots.txt' && lowerPath !== '/ai.txt') {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noai, noimageai, noarchive, nosnippet');
@@ -651,6 +661,7 @@ app.get('/api/security/status', (req, res) => {
   return res.json({
     success: true,
     turnstileEnabled: Boolean(secret),
+    strictTurnstile: true,
     verified: hasValidHumanShield(req),
     siteKey,
     challenge: createHumanChallenge(ua, ipPrefix),
@@ -668,6 +679,7 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
     | {
         webdriver?: boolean;
         automationDetected?: boolean;
+        userInteracted?: boolean;
         screenWidth?: number;
         screenHeight?: number;
       }
@@ -699,13 +711,33 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
   const ua = String(req.get('user-agent') || '');
   const host = normalizeHost(String(req.get('x-forwarded-host') || req.get('host') || ''));
 
+  const userInteracted = clientSignals?.userInteracted === true;
+  if (!userInteracted) {
+    return res.status(403).json({
+      success: false,
+      error: 'Complete the Cloudflare security check and tap Verify to continue',
+    });
+  }
+
+  const powOk = verifyPowNonce(challenge, powNonce);
+  if (!powOk || !verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Security challenge expired or invalid. Please retry.',
+    });
+  }
+
+  if (!isValidTurnstileTokenFormat(token)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Cloudflare Turnstile verification is strictly required.',
+    });
+  }
+  if (!consumeOnce('cf', token, 15 * 60_000)) {
+    return res.status(403).json({ success: false, error: 'Verification token already used' });
+  }
+
   if (secret) {
-    if (!token || token.length < 20 || token.length > 4096) {
-      return res.status(403).json({ success: false, error: 'Cloudflare verification token required' });
-    }
-    if (!consumeOnce('cf', token, 15 * 60_000)) {
-      return res.status(403).json({ success: false, error: 'Verification token already used' });
-    }
     try {
       const form = new URLSearchParams({
         secret,
@@ -739,7 +771,7 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
         });
       }
       if (cfData.hostname && host) {
-        const cfHost = normalizeHost(cfData.hostname);
+        const cfHost = normalizeHost(cfData.hostname).split(':')[0];
         const reqHostNoPort = host.split(':')[0];
         if (cfHost !== reqHostNoPort) {
           return res.status(403).json({
@@ -752,27 +784,6 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
       return res.status(502).json({
         success: false,
         error: 'Security verification service temporarily unreachable',
-      });
-    }
-  } else {
-    const hasTurnstileToken = token.length >= 20 && token.length <= 4096;
-    const userClickedFallback = Boolean(
-      (req.body?.clientSignals as { userInteracted?: boolean } | undefined)?.userInteracted
-    );
-    const powOk = verifyPowNonce(challenge, powNonce);
-    if (hasTurnstileToken) {
-      if (!consumeOnce('cf', token, 15 * 60_000)) {
-        return res.status(403).json({ success: false, error: 'Verification token already used' });
-      }
-      if (challenge) {
-        verifyAndConsumeChallenge(challenge, ua, ipPrefix);
-      }
-    } else if (userClickedFallback && powOk && verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
-      // Allow interactive single-use cryptographic PoW challenge when Turnstile widget stalled & backend secret isn't configured
-    } else {
-      return res.status(403).json({
-        success: false,
-        error: 'Complete the Cloudflare security check to continue',
       });
     }
   }
@@ -2597,7 +2608,13 @@ app.get('/api/get_part', async (req, res) => {
     return res.status(403).json({ success: false, cloneBlocked: true, error: CLONE_BLOCK_MESSAGE });
   }
   try {
-    const qs = sanitizeForwardedQuery(req.query as Record<string, unknown>);
+    const qs = sanitizeForwardedQuery(req.query as Record<string, unknown>, [
+      'v',
+      'part',
+      'token',
+      'id',
+      'file',
+    ]);
     const data = await fetchJsonWithTimeout(`https://desitv.4umovies.site/api/get_part${qs}`, 8000);
     res.json(data);
   } catch {
