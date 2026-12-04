@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'motion/react';
 import { NetMovie, WorldId } from './types';
 import { HubPage } from './components/HubPage';
@@ -11,8 +11,46 @@ import { StudyHubWorld } from './components/StudyHubWorld';
 import { SplashLoader } from './components/SplashLoader';
 import { TurnstileShield } from './components/TurnstileShield';
 import { CloneGuardScreen } from './components/CloneGuardScreen';
+import { AccessKeyModal } from './components/AccessKeyModal';
 import { checkCloneEnvironment, installAntiCloneGuards } from './utils/antiClone';
-import { warmJsonCache } from './utils/apiCache';
+import { getShieldHeaders, warmJsonCache } from './utils/apiCache';
+import {
+  claimArolinksKey,
+  OpenKeyModalDetail,
+  syncAccessKeyStatus,
+} from './utils/accessKey';
+
+interface InitialClaimRedirect {
+  claimToken: string;
+  world: WorldId | null;
+}
+
+function captureInitialClaimFromUrl(): InitialClaimRedirect | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const claimToken = params.get('pf_claim')?.trim() || '';
+  if (!claimToken) return null;
+  const rawW = (params.get('pf_world') || '').trim().toLowerCase();
+  const validWorld: WorldId | null =
+    rawW === 'net' ||
+    rawW === 'sony' ||
+    rawW === 'desitv' ||
+    rawW === 'spotify' ||
+    rawW === 'primeanime' ||
+    rawW === 'study'
+      ? (rawW as WorldId)
+      : null;
+
+  params.delete('pf_claim');
+  params.delete('pf_world');
+  const nextSearch = params.toString();
+  const cleanUrl =
+    window.location.pathname +
+    (nextSearch ? `?${nextSearch}` : '') +
+    (window.location.hash || '');
+  window.history.replaceState(window.history.state, '', cleanUrl);
+  return { claimToken, world: validWorld };
+}
 
 function detectInitialWorld(): WorldId {
   const host = window.location.hostname.toLowerCase();
@@ -114,6 +152,19 @@ export default function App() {
     return check.blocked ? check.reason : '';
   });
 
+  const [initialClaim] = useState<InitialClaimRedirect | null>(captureInitialClaimFromUrl);
+  const claimAttemptedRef = useRef(false);
+  const [keyModal, setKeyModal] = useState<{
+    open: boolean;
+    title?: string;
+    world?: WorldId;
+  }>({ open: false });
+  const pendingPlayCallbackRef = useRef<(() => void) | null>(null);
+  const [keyNotice, setKeyNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     const cleanup = installAntiCloneGuards((reason) => {
       setCloneBlockReason(reason || 'Unauthorized clone or scraper detected.');
@@ -131,6 +182,28 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const handleOpenKey = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenKeyModalDetail>).detail || {};
+      pendingPlayCallbackRef.current = detail.onUnlocked || null;
+      setKeyModal({
+        open: true,
+        title: detail.title,
+        world: detail.world,
+      });
+    };
+    const handleRequireKey = () => {
+      pendingPlayCallbackRef.current = null;
+      setKeyModal({ open: true });
+    };
+    window.addEventListener('pf:open-key-modal', handleOpenKey);
+    window.addEventListener('pf:require-access-key', handleRequireKey);
+    return () => {
+      window.removeEventListener('pf:open-key-modal', handleOpenKey);
+      window.removeEventListener('pf:require-access-key', handleRequireKey);
+    };
+  }, []);
+
   const handleSplashComplete = useCallback(() => {
     setShowSplash(false);
   }, []);
@@ -139,7 +212,7 @@ export default function App() {
     setEntryVerified(true);
   }, []);
 
-  // Warm primary catalogs into shared client cache once browser security shield passes
+  // Warm primary catalogs & sync/claim 24h Access Key once browser Turnstile shield passes
   useEffect(() => {
     if (!entryVerified) return;
     warmJsonCache('/api/net/home');
@@ -148,7 +221,35 @@ export default function App() {
     warmJsonCache('/api/music/home');
     warmJsonCache('/api/sony/catalog');
     warmJsonCache('/api/desitv/catalog');
-  }, [entryVerified]);
+
+    const headers = getShieldHeaders();
+    if (initialClaim?.claimToken && !claimAttemptedRef.current) {
+      claimAttemptedRef.current = true;
+      claimArolinksKey(initialClaim.claimToken, headers)
+        .then((res) => {
+          setKeyNotice({
+            type: 'success',
+            text: `24-Hour Access Key (${res.keyId}) unlocked! Enjoy unlimited streaming.`,
+          });
+          if (initialClaim.world) {
+            setPendingSection({ target: initialClaim.world });
+          }
+          window.setTimeout(() => setKeyNotice(null), 6500);
+        })
+        .catch((err) => {
+          setKeyNotice({
+            type: 'error',
+            text:
+              err instanceof Error
+                ? err.message
+                : 'Key verification expired or invalid. Please tap Get Key again.',
+          });
+          window.setTimeout(() => setKeyNotice(null), 7000);
+        });
+    } else {
+      syncAccessKeyStatus(headers).catch(() => {});
+    }
+  }, [entryVerified, initialClaim]);
 
   const commitNavigateTo = useCallback(
     (target: WorldId, initialMovie?: NetMovie) => {
@@ -282,6 +383,34 @@ export default function App() {
         onSectionVerified={handleSectionVerified}
         onCancelSection={handleCancelSection}
       />
+      <AccessKeyModal
+        open={entryVerified && keyModal.open}
+        title={keyModal.title}
+        world={keyModal.world}
+        onClose={() => {
+          pendingPlayCallbackRef.current = null;
+          setKeyModal({ open: false });
+        }}
+        onUnlocked={() => {
+          setKeyModal({ open: false });
+          const cb = pendingPlayCallbackRef.current;
+          pendingPlayCallbackRef.current = null;
+          if (cb) cb();
+        }}
+      />
+      {keyNotice && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[128] max-w-md w-[92vw] pointer-events-auto">
+          <div
+            className={`px-4 py-3 rounded-2xl border backdrop-blur-xl shadow-2xl text-xs sm:text-sm font-semibold text-center ${
+              keyNotice.type === 'success'
+                ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200'
+                : 'bg-red-950/90 border-red-500/40 text-red-200'
+            }`}
+          >
+            {keyNotice.text}
+          </div>
+        </div>
+      )}
       <AnimatePresence>
         {entryVerified && showSplash && world === 'net' && (
           <SplashLoader

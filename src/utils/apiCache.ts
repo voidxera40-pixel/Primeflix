@@ -1,3 +1,5 @@
+import { clearAccessKeySession, getAccessKeyToken, getUidToken } from './accessKey';
+
 interface CacheRecord<T> {
   data: T;
   expiresAt: number;
@@ -41,6 +43,10 @@ export function getShieldHeaders(): Record<string, string> {
   };
   if (inMemoryShieldToken) headers['X-Prime-Shield'] = inMemoryShieldToken;
   if (inMemorySectionToken) headers['X-Prime-Section'] = inMemorySectionToken;
+  const uid = getUidToken();
+  const ak = getAccessKeyToken();
+  if (uid) headers['X-Prime-Uid'] = uid;
+  if (ak) headers['X-Prime-Access-Key'] = ak;
   return headers;
 }
 
@@ -72,6 +78,9 @@ export async function fetchJsonCached<T = any>(
               detail: { reason: body?.error || 'Unauthorized cloning or scraping blocked.' },
             })
           );
+        } else if (body?.requiresAccessKey && typeof window !== 'undefined') {
+          clearAccessKeySession();
+          window.dispatchEvent(new CustomEvent('pf:require-access-key'));
         } else if (body?.requiresTurnstile && typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('pf:require-turnstile', {

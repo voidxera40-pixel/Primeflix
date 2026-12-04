@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { SonyCategory, SonyEpisode, SonyShow } from '../types';
 import { fetchJsonCached, getMediaTicket } from '../utils/apiCache';
+import { getAccessKeyToken, getUidToken, requestPlayWithAccessKey } from '../utils/accessKey';
 import {
   enterFullscreenLandscape,
   exitFullscreenLandscape,
@@ -196,14 +197,25 @@ export const SonyWorld: React.FC<SonyWorldProps> = ({ onBackToHub }) => {
   }, []);
 
   const startPlayingEpisode = (ep: SonyEpisode, showId: string) => {
-    window.history.pushState(
-      { world: 'sony', layer: 'watch', showId, epId: ep.contentId },
-      '',
-      `#/sony/watch/${encodeURIComponent(showId)}/${encodeURIComponent(ep.contentId)}`
+    requestPlayWithAccessKey(
+      () => {
+        window.history.pushState(
+          { world: 'sony', layer: 'watch', showId, epId: ep.contentId },
+          '',
+          `#/sony/watch/${encodeURIComponent(showId)}/${encodeURIComponent(ep.contentId)}`
+        );
+        setPlayingEpisode(ep);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      },
+      { world: 'sony', title: ep.title }
     );
-    setPlayingEpisode(ep);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  useEffect(() => {
+    const onExpired = () => setPlayingEpisode(null);
+    window.addEventListener('pf:require-access-key', onExpired);
+    return () => window.removeEventListener('pf:require-access-key', onExpired);
+  }, []);
 
   const openShow = async (show: SonyShow, autoPlayFirst = false) => {
     window.history.pushState(
@@ -311,8 +323,12 @@ export const SonyWorld: React.FC<SonyWorldProps> = ({ onBackToHub }) => {
         });
 
         const mt = getMediaTicket();
+        const ak = getAccessKeyToken();
+        const uid = getUidToken();
         const mpdUrl = `/api/sony/stream.mpd?id=${encodeURIComponent(episodeContentId)}${
           mt ? `&mt=${encodeURIComponent(mt)}` : ''
+        }${ak ? `&ak=${encodeURIComponent(ak)}` : ''}${
+          uid ? `&uid=${encodeURIComponent(uid)}` : ''
         }`;
         await player.load(mpdUrl);
         if (!active || !videoRef.current) return;

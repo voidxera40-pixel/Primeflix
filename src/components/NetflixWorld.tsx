@@ -22,6 +22,7 @@ import {
 import { NetMovie } from '../types';
 import { NetPlayerView, buildNetStreamsUrl } from './NetPlayerView';
 import { fetchJsonCached, warmJsonCache } from '../utils/apiCache';
+import { hasActiveAccessKey, requestPlayWithAccessKey } from '../utils/accessKey';
 import {
   formatShortTime,
   getContinueWatchingList,
@@ -195,19 +196,21 @@ export const NetflixWorld: React.FC<NetflixWorldProps> = ({ onBackToHub, initial
     );
     setDetailMovie(movie);
     setDetailRelated(topMovies.filter((m) => m.imdb_id !== movie.imdb_id).slice(0, 8));
-    // Warm Server 1 stream resolution in background so Play starts instantly
-    const isSeries = movie.type === 'series' || (Array.isArray(movie.videos) && movie.videos.length > 0);
-    warmJsonCache(
-      buildNetStreamsUrl({
-        tmdbId: movie.tmdb_id || '',
-        imdbId: movie.imdb_id || movie.id || '',
-        title: movie.name || '',
-        isTv: isSeries,
-        season: movie.initialSeason || 1,
-        episode: movie.initialEpisode || 1,
-      }),
-      15 * 60 * 1000
-    );
+    // Warm Server 1 stream resolution in background only if user already holds a valid 24h Access Key
+    if (hasActiveAccessKey()) {
+      const isSeries = movie.type === 'series' || (Array.isArray(movie.videos) && movie.videos.length > 0);
+      warmJsonCache(
+        buildNetStreamsUrl({
+          tmdbId: movie.tmdb_id || '',
+          imdbId: movie.imdb_id || movie.id || '',
+          title: movie.name || '',
+          isTv: isSeries,
+          season: movie.initialSeason || 1,
+          episode: movie.initialEpisode || 1,
+        }),
+        15 * 60 * 1000
+      );
+    }
     try {
       const data = await fetchJsonCached(
         `/api/net/movie/${encodeURIComponent(id)}?type=${encodeURIComponent(movie.type || 'movie')}`,
@@ -228,50 +231,61 @@ export const NetflixWorld: React.FC<NetflixWorldProps> = ({ onBackToHub, initial
     }
   };
 
-  const openPlayer = async (movie: NetMovie) => {
-    const saved = getLastWatchedForShow(movie);
-    const startSeason = movie.initialSeason || saved?.season || 1;
-    const startEpisode = movie.initialEpisode || saved?.episode || 1;
-    const targetMovie: NetMovie = {
-      ...movie,
-      initialSeason: startSeason,
-      initialEpisode: startEpisode,
-    };
-    const id = targetMovie.imdb_id || targetMovie.id;
-    if (!window.location.hash.toLowerCase().startsWith('#/net/detail')) {
-      lastDetailRef.current = null;
-    }
-    window.history.pushState(
-      { world: 'net', layer: 'watch', id },
-      '',
-      `#/net/watch/${encodeURIComponent(id)}`
-    );
-    setDetailMovie(null);
-    setPlayingMovie(targetMovie);
-    try {
-      const data = await fetchJsonCached(
-        `/api/net/movie/${encodeURIComponent(id)}?type=${encodeURIComponent(targetMovie.type || 'movie')}`,
-        10 * 60 * 1000
-      );
-      if (data?.success && data.movie) {
-        setPlayingMovie((prev) =>
-          prev
-            ? {
-                ...prev,
-                ...data.movie,
-                initialSeason: prev.initialSeason || startSeason,
-                initialEpisode: prev.initialEpisode || startEpisode,
-              }
-            : data.movie
-        );
-        if (Array.isArray(data.related) && data.related.length > 0) {
-          setDetailRelated(data.related);
+  const openPlayer = (movie: NetMovie) => {
+    requestPlayWithAccessKey(
+      async () => {
+        const saved = getLastWatchedForShow(movie);
+        const startSeason = movie.initialSeason || saved?.season || 1;
+        const startEpisode = movie.initialEpisode || saved?.episode || 1;
+        const targetMovie: NetMovie = {
+          ...movie,
+          initialSeason: startSeason,
+          initialEpisode: startEpisode,
+        };
+        const id = targetMovie.imdb_id || targetMovie.id;
+        if (!window.location.hash.toLowerCase().startsWith('#/net/detail')) {
+          lastDetailRef.current = null;
         }
-      }
-    } catch {
-      // ignore
-    }
+        window.history.pushState(
+          { world: 'net', layer: 'watch', id },
+          '',
+          `#/net/watch/${encodeURIComponent(id)}`
+        );
+        setDetailMovie(null);
+        setPlayingMovie(targetMovie);
+        try {
+          const data = await fetchJsonCached(
+            `/api/net/movie/${encodeURIComponent(id)}?type=${encodeURIComponent(targetMovie.type || 'movie')}`,
+            10 * 60 * 1000
+          );
+          if (data?.success && data.movie) {
+            setPlayingMovie((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...data.movie,
+                    initialSeason: prev.initialSeason || startSeason,
+                    initialEpisode: prev.initialEpisode || startEpisode,
+                  }
+                : data.movie
+            );
+            if (Array.isArray(data.related) && data.related.length > 0) {
+              setDetailRelated(data.related);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      },
+      { world: 'net', title: movie.name }
+    );
   };
+
+  useEffect(() => {
+    const onExpired = () => setPlayingMovie(null);
+    window.addEventListener('pf:require-access-key', onExpired);
+    return () => window.removeEventListener('pf:require-access-key', onExpired);
+  }, []);
 
   const initialHandledRef = React.useRef<string | null>(null);
   useEffect(() => {

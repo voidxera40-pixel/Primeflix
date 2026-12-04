@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { NetMovie } from '../types';
 import { fetchJsonCached } from '../utils/apiCache';
+import { hasActiveAccessKey } from '../utils/accessKey';
 import {
   enterFullscreenLandscape,
   exitFullscreenLandscape,
@@ -548,6 +549,7 @@ export const NetPlayerView: React.FC<NetPlayerViewProps> = ({
         setStreams(list);
         setSubtitles(subs);
         if (list.length === 0 && activeServerRef.current === 'adfree') {
+          if (!hasActiveAccessKey()) return;
           const hasTmdb = Boolean(data?.tmdbId || movie.tmdb_id || resolvedTmdbId);
           setActiveServer(hasTmdb ? 'vidlink' : 'multiaudio');
           setShowMoreServers(true);
@@ -555,6 +557,7 @@ export const NetPlayerView: React.FC<NetPlayerViewProps> = ({
       })
       .catch(() => {
         if (cancelled || activeServerRef.current !== 'adfree') return;
+        if (!hasActiveAccessKey()) return;
         const hasTmdb = Boolean(movie.tmdb_id || resolvedTmdbId);
         setActiveServer(hasTmdb ? 'vidlink' : 'multiaudio');
         setShowMoreServers(true);

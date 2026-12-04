@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { MusicTrack } from '../types';
 import { fetchJsonCached } from '../utils/apiCache';
+import { requestPlayWithAccessKey } from '../utils/accessKey';
 
 interface SpotifyWorldProps {
   onBackToHub: () => void;
@@ -239,19 +240,35 @@ export const SpotifyWorld: React.FC<SpotifyWorldProps> = ({ onBackToHub }) => {
   }, [currentTrack?.id]);
 
   const playTrack = (track: MusicTrack, list?: MusicTrack[]) => {
-    if (list && list.length > 0) setQueue(list);
-    if (currentTrack?.id === track.id && audioRef.current) {
-      if (isPlaying) {
-        audioRef.current.pause();
-        setIsPlaying(false);
-      } else {
-        audioRef.current.play().catch(() => {});
-        setIsPlaying(true);
-      }
-      return;
-    }
-    setCurrentTrack(track);
+    requestPlayWithAccessKey(
+      () => {
+        if (list && list.length > 0) setQueue(list);
+        if (currentTrack?.id === track.id && audioRef.current) {
+          if (isPlaying) {
+            audioRef.current.pause();
+            setIsPlaying(false);
+          } else {
+            audioRef.current.play().catch(() => {});
+            setIsPlaying(true);
+          }
+          return;
+        }
+        setCurrentTrack(track);
+      },
+      { world: 'spotify', title: track.title }
+    );
   };
+
+  useEffect(() => {
+    const onExpired = () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      setIsPlaying(false);
+    };
+    window.addEventListener('pf:require-access-key', onExpired);
+    return () => window.removeEventListener('pf:require-access-key', onExpired);
+  }, []);
 
   const togglePlayPause = () => {
     if (!audioRef.current) return;

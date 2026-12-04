@@ -26,6 +26,8 @@ function resolveSigningSecret(): string {
     process.env.K_SERVICE,
     process.env.K_REVISION,
     process.env.GEMINI_API_KEY,
+    process.env.TURNSTILE_SECRET_KEY,
+    process.env.AROLINKS_API_TOKEN,
     process.env.APP_URL,
   ].filter(Boolean);
 
@@ -402,6 +404,161 @@ function hasValidHumanShield(req: express.Request): boolean {
   const headerToken = String(req.get('x-prime-shield') || '').trim();
   if (verifyHumanToken(headerToken, ua, ipPrefix)) return true;
   return false;
+}
+
+const ACCESS_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+
+function uidHashOf(uid: string): string {
+  return crypto.createHash('sha256').update(`pfuid|${uid}`).digest('hex').slice(0, 12);
+}
+
+function verifySignedUidToken(token: string | undefined): string {
+  if (!token || token.length > 160) return '';
+  const parts = token.split('.');
+  if (parts.length !== 2) return '';
+  const [uid, sig] = parts;
+  if (!uid || !/^[A-Za-z0-9_-]{10,40}$/.test(uid)) return '';
+  return hmacVerify(`uid|${uid}`, sig) ? uid : '';
+}
+
+function getOrCreateSignedUid(
+  req: express.Request,
+  res?: express.Response
+): { uid: string; uidToken: string } {
+  const cookies = parseCookies(req.headers.cookie);
+  const fromCookie = verifySignedUidToken(cookies.pf_uid);
+  const fromHeader = verifySignedUidToken(String(req.get('x-prime-uid') || '').trim());
+  const existing = fromCookie || fromHeader;
+  if (existing) {
+    const uidToken = `${existing}.${hmacSign(`uid|${existing}`)}`;
+    if (res && !fromCookie) {
+      const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+      res.cookie('pf_uid', uidToken, {
+        httpOnly: true,
+        secure: isHttps,
+        sameSite: isHttps ? 'none' : 'lax',
+        ...(isHttps ? { partitioned: true } : {}),
+        maxAge: 365 * 24 * 3600 * 1000,
+        path: '/',
+      });
+    }
+    return { uid: existing, uidToken };
+  }
+  const freshUid = crypto.randomBytes(12).toString('base64url');
+  const uidToken = `${freshUid}.${hmacSign(`uid|${freshUid}`)}`;
+  if (res) {
+    const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+    res.cookie('pf_uid', uidToken, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: isHttps ? 'none' : 'lax',
+      ...(isHttps ? { partitioned: true } : {}),
+      maxAge: 365 * 24 * 3600 * 1000,
+      path: '/',
+    });
+  }
+  return { uid: freshUid, uidToken };
+}
+
+function createAccessKeyToken(
+  uid: string,
+  ua: string,
+  ipPrefix: string
+): { token: string; expiresAt: number; keyId: string } {
+  const expiresAt = Date.now() + ACCESS_KEY_TTL_MS;
+  const keyId = `PF-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const uidHash = uidHashOf(uid);
+  const fp = clientFingerprint(ua, ipPrefix);
+  const payload = `${expiresAt}.${keyId}.${uidHash}.${fp}`;
+  return {
+    token: `${payload}.${hmacSign(`ak|${payload}`)}`,
+    expiresAt,
+    keyId,
+  };
+}
+
+function verifyAccessKeyToken(
+  token: string | undefined,
+  uid: string,
+  ua: string,
+  ipPrefix: string
+): { expiresAt: number; keyId: string; token: string } | null {
+  if (!token || token.length > 320) return null;
+  const parts = token.split('.');
+  if (parts.length !== 5) return null;
+  const [expStr, keyId, uidHash, fp, sig] = parts;
+  const expiresAt = Number(expStr);
+  if (!Number.isFinite(expiresAt) || expiresAt < Date.now() || !keyId || !uidHash || !fp) {
+    return null;
+  }
+  if (fp !== clientFingerprint(ua, ipPrefix)) return null;
+  if (uid && uidHash !== uidHashOf(uid)) return null;
+  const payload = `${expStr}.${keyId}.${uidHash}.${fp}`;
+  if (!hmacVerify(`ak|${payload}`, sig)) return null;
+  return { expiresAt, keyId, token };
+}
+
+function setAccessKeyCookie(res: express.Response, req: express.Request, token: string): void {
+  const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+  res.cookie('pf_access_key', token, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
+    maxAge: ACCESS_KEY_TTL_MS,
+    path: '/',
+  });
+}
+
+function setPendingKeyCookie(res: express.Response, req: express.Request, token: string): void {
+  const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+  res.cookie('pf_pending_key', token, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
+    maxAge: 30 * 60 * 1000,
+    path: '/',
+  });
+}
+
+function clearPendingKeyCookie(res: express.Response, req: express.Request): void {
+  const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+  res.clearCookie('pf_pending_key', {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
+    path: '/',
+  });
+}
+
+function hasValidAccessKey(
+  req: express.Request,
+  allowQueryParam = true
+): { expiresAt: number; keyId: string; token: string } | null {
+  const ua = String(req.get('user-agent') || '');
+  const ipPrefix = getClientIpPrefix(req);
+  const cookies = parseCookies(req.headers.cookie);
+  const uid =
+    verifySignedUidToken(cookies.pf_uid) ||
+    verifySignedUidToken(String(req.get('x-prime-uid') || '').trim()) ||
+    (allowQueryParam ? verifySignedUidToken(String(req.query.uid || '').trim()) : '');
+
+  const cookieVerified = verifyAccessKeyToken(cookies.pf_access_key, uid, ua, ipPrefix);
+  if (cookieVerified) return cookieVerified;
+
+  const headerToken = String(req.get('x-prime-access-key') || '').trim();
+  const headerVerified = verifyAccessKeyToken(headerToken, uid, ua, ipPrefix);
+  if (headerVerified) return headerVerified;
+
+  if (allowQueryParam) {
+    const queryToken = String(req.query.ak || '').trim();
+    const queryVerified = verifyAccessKeyToken(queryToken, uid, ua, ipPrefix);
+    if (queryVerified) return queryVerified;
+  }
+
+  return null;
 }
 
 // Global security, bot/cloner block & anti-AI headers (preserves iframe preview compatibility)
@@ -810,6 +967,266 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
     shieldToken: humanToken,
     sectionToken,
     mediaTicket,
+  });
+});
+
+// ============================================================================
+// 0B. 24-HOUR PER-USER AROLINKS "GET KEY" VERIFICATION SYSTEM
+// ============================================================================
+app.get('/api/key/status', (req, res) => {
+  const ua = String(req.get('user-agent') || '');
+  const ipPrefix = getClientIpPrefix(req);
+  const { uidToken } = getOrCreateSignedUid(req, res);
+  const active = hasValidAccessKey(req, false);
+  const arolinksConfigured = Boolean((process.env.AROLINKS_API_TOKEN || '').trim());
+
+  return res.json({
+    success: true,
+    uidToken,
+    hasKey: Boolean(active),
+    expiresAt: active?.expiresAt || 0,
+    remainingMs: active ? Math.max(0, active.expiresAt - Date.now()) : 0,
+    keyId: active?.keyId || '',
+    accessKeyToken: active?.token || '',
+    arolinksConfigured,
+    challenge: createHumanChallenge(ua, ipPrefix),
+  });
+});
+
+app.post('/api/key/create', async (req, res) => {
+  const arolinksToken = (process.env.AROLINKS_API_TOKEN || '').trim();
+  if (!arolinksToken) {
+    return res.status(503).json({
+      success: false,
+      missingArolinksConfig: true,
+      error: 'Get Key service is not configured yet (AROLINKS_API_TOKEN missing on server).',
+    });
+  }
+
+  const challenge = String(req.body?.challenge || '').trim();
+  const powNonce = String(req.body?.powNonce || '').trim();
+  const userInteracted = req.body?.clientSignals?.userInteracted === true;
+  const rawWorld = String(req.body?.world || '').trim().toLowerCase();
+  const returnWorld = VALID_SECTIONS.has(rawWorld) ? rawWorld : '';
+
+  const ua = String(req.get('user-agent') || '');
+  const ipPrefix = getClientIpPrefix(req);
+
+  if (!userInteracted || !verifyPowNonce(challenge, powNonce) || !verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Invalid or expired security challenge. Please retry.',
+    });
+  }
+
+  const reqHost = normalizeHost(String(req.get('x-forwarded-host') || req.get('host') || ''));
+  if (!reqHost || !isAuthorizedDeploymentHost(reqHost)) {
+    return res.status(403).json({ success: false, cloneBlocked: true, error: CLONE_BLOCK_MESSAGE });
+  }
+
+  const { uid, uidToken } = getOrCreateSignedUid(req, res);
+  const issuedAt = Date.now();
+  const exp = issuedAt + 30 * 60 * 1000;
+  const taskId = crypto.randomBytes(12).toString('base64url');
+  const alias = `pf${crypto.randomBytes(5).toString('hex')}`;
+  const uidHash = uidHashOf(uid);
+  const fp = clientFingerprint(ua, ipPrefix);
+
+  const claimBase = `${issuedAt}.${exp}.${taskId}.${uidHash}.${fp}`;
+  const claimToken = `${claimBase}.${hmacSign(`claim|${claimBase}`)}`;
+
+  const pendingBase = `${issuedAt}.${exp}.${taskId}.${uidHash}.${fp}`;
+  const pendingToken = `${pendingBase}.${hmacSign(`pend|${pendingBase}`)}`;
+
+  const proto = String(req.get('x-forwarded-proto') || (req.secure ? 'https' : 'http'))
+    .split(',')[0]
+    .trim();
+  const destination = new URL(`${proto === 'http' ? 'http' : 'https'}://${reqHost}/`);
+  destination.searchParams.set('pf_claim', claimToken);
+  if (returnWorld) {
+    destination.searchParams.set('pf_world', returnWorld);
+  }
+
+  const shortenViaArolinks = async (customAlias?: string): Promise<string> => {
+    const apiUrl = new URL('https://arolinks.com/api');
+    apiUrl.searchParams.set('api', arolinksToken);
+    apiUrl.searchParams.set('url', destination.toString());
+    if (customAlias) {
+      apiUrl.searchParams.set('alias', customAlias);
+    }
+    const arRes = await fetch(apiUrl.toString(), {
+      method: 'GET',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'application/json, text/plain, */*',
+      },
+      signal: AbortSignal.timeout(9000),
+    });
+    const rawBody = await arRes.text();
+    try {
+      const parsed = JSON.parse(rawBody) as {
+        status?: string;
+        shortenedUrl?: string;
+        message?: string;
+      };
+      if (parsed?.status === 'success' && parsed?.shortenedUrl && /^https?:\/\//i.test(parsed.shortenedUrl)) {
+        return parsed.shortenedUrl.trim();
+      }
+      throw new Error(parsed?.message || 'Arolinks failed to shorten key URL');
+    } catch (err) {
+      const trimmed = rawBody.trim();
+      if (/^https?:\/\/\S+/i.test(trimmed)) {
+        return trimmed;
+      }
+      throw err instanceof Error ? err : new Error('Arolinks response invalid');
+    }
+  };
+
+  try {
+    let shortUrl = '';
+    try {
+      shortUrl = await shortenViaArolinks(alias);
+    } catch {
+      shortUrl = await shortenViaArolinks();
+    }
+
+    setPendingKeyCookie(res, req, pendingToken);
+    return res.json({
+      success: true,
+      shortUrl,
+      pendingToken,
+      uidToken,
+      taskId,
+    });
+  } catch {
+    return res.status(502).json({
+      success: false,
+      error: 'Could not generate key task link right now. Please try again in a moment.',
+    });
+  }
+});
+
+app.post('/api/key/claim', (req, res) => {
+  const claimToken = String(req.body?.claimToken || '').trim();
+  const challenge = String(req.body?.challenge || '').trim();
+  const powNonce = String(req.body?.powNonce || '').trim();
+
+  const ua = String(req.get('user-agent') || '');
+  const ipPrefix = getClientIpPrefix(req);
+
+  if (!verifyPowNonce(challenge, powNonce) || !verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Security challenge invalid or expired. Please try again.',
+    });
+  }
+
+  if (!claimToken || claimToken.length > 360) {
+    return res.status(403).json({
+      success: false,
+      error: 'Invalid or missing task verification token.',
+    });
+  }
+
+  const claimParts = claimToken.split('.');
+  if (claimParts.length !== 6) {
+    return res.status(403).json({ success: false, error: 'Malformed verification key.' });
+  }
+  const [issuedStr, expStr, taskId, claimUidHash, claimFp, claimSig] = claimParts;
+  const issuedAt = Number(issuedStr);
+  const exp = Number(expStr);
+  const now = Date.now();
+
+  if (
+    !Number.isFinite(issuedAt) ||
+    !Number.isFinite(exp) ||
+    exp < now ||
+    !taskId ||
+    !claimUidHash ||
+    !claimFp
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: 'This key link has expired. Please tap Get Key to start a fresh task.',
+    });
+  }
+
+  if (claimFp !== clientFingerprint(ua, ipPrefix)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Key links cannot be shared across devices or browsers. Generate your own key.',
+    });
+  }
+
+  const claimBase = `${issuedStr}.${expStr}.${taskId}.${claimUidHash}.${claimFp}`;
+  if (!hmacVerify(`claim|${claimBase}`, claimSig)) {
+    return res.status(403).json({ success: false, error: 'Tampered verification key rejected.' });
+  }
+
+  // Enforce realistic Arolinks task completion window (at least 4 seconds after link creation)
+  if (now - issuedAt < 4000) {
+    return res.status(403).json({
+      success: false,
+      error: 'Task completed too quickly. Complete all Arolinks steps to unlock.',
+    });
+  }
+
+  const { uid, uidToken } = getOrCreateSignedUid(req, res);
+  if (uidHashOf(uid) !== claimUidHash) {
+    return res.status(403).json({
+      success: false,
+      error: 'This key belongs to another user session. Please generate your own key.',
+    });
+  }
+
+  // Require matching unredeemed pending task cookie/header so leaked claim URLs cannot be bypassed or replayed
+  const cookies = parseCookies(req.headers.cookie);
+  const rawPending =
+    cookies.pf_pending_key ||
+    String(req.body?.pendingToken || req.get('x-prime-key-pending') || '').trim();
+  const pendParts = rawPending.split('.');
+  if (pendParts.length !== 6) {
+    return res.status(403).json({
+      success: false,
+      error: 'No active key task found for this browser. Please tap Get Key first.',
+    });
+  }
+  const [pIssued, pExp, pTaskId, pUidHash, pFp, pSig] = pendParts;
+  const pExpNum = Number(pExp);
+  const pendBase = `${pIssued}.${pExp}.${pTaskId}.${pUidHash}.${pFp}`;
+  if (
+    !Number.isFinite(pExpNum) ||
+    pExpNum < now ||
+    !hmacVerify(`pend|${pendBase}`, pSig) ||
+    pTaskId !== taskId ||
+    pUidHash !== claimUidHash ||
+    pFp !== claimFp
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: 'Key task mismatch or already redeemed. Generate a new key.',
+    });
+  }
+
+  if (!consumeOnce('keyclaim', taskId, ACCESS_KEY_TTL_MS)) {
+    return res.status(403).json({
+      success: false,
+      error: 'This task key has already been used. Please generate a new key.',
+    });
+  }
+
+  const accessKey = createAccessKeyToken(uid, ua, ipPrefix);
+  setAccessKeyCookie(res, req, accessKey.token);
+  clearPendingKeyCookie(res, req);
+
+  return res.json({
+    success: true,
+    unlocked: true,
+    accessKeyToken: accessKey.token,
+    expiresAt: accessKey.expiresAt,
+    remainingMs: ACCESS_KEY_TTL_MS,
+    keyId: accessKey.keyId,
+    uidToken,
   });
 });
 
@@ -2040,6 +2457,13 @@ async function resolveNetStreamsPayload(opts: {
 }
 
 app.get('/api/net/streams', async (req, res) => {
+  if (!hasValidAccessKey(req)) {
+    return res.status(403).json({
+      success: false,
+      requiresAccessKey: true,
+      error: '24-hour Access Key required. Complete the Get Key task to watch.',
+    });
+  }
   try {
     const rawType = String(req.query.type || 'movie').toLowerCase();
     const mediaType = rawType === 'series' || rawType === 'tv' ? 'tv' : 'movie';
@@ -2328,6 +2752,9 @@ app.get('/api/sony/stream.mpd', async (req, res) => {
   if (!cookieAuthorized && !ticketAuthorized) {
     return res.status(403).send(CLONE_BLOCK_MESSAGE);
   }
+  if (!hasValidAccessKey(req)) {
+    return res.status(403).send('24-hour Access Key required.');
+  }
 
   const id = String(req.query.id || '').trim();
   if (!id || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) {
@@ -2462,22 +2889,25 @@ app.get('/api/desitv/catalog', async (_req, res) => {
 function hasDesiMediaAuthorization(req: express.Request): boolean {
   const ua = String(req.get('user-agent') || '');
   const ipPrefix = getClientIpPrefix(req);
-  if (hasValidHumanShield(req)) return true;
-  const mt = String(req.query.mt || '').trim();
-  if (verifyMediaTicket(mt, ua, ipPrefix)) return true;
+  const hasShield = hasValidHumanShield(req) || verifyMediaTicket(String(req.query.mt || '').trim(), ua, ipPrefix);
+  let hasKey = Boolean(hasValidAccessKey(req));
   const ref = String(req.get('referer') || '').trim();
-  if (ref) {
+  if ((!hasShield || !hasKey) && ref) {
     try {
       const refUrl = new URL(ref);
       const refMt = refUrl.searchParams.get('mt') || '';
-      if (refUrl.pathname === '/api/desitv/stream' && verifyMediaTicket(refMt, ua, ipPrefix)) {
-        return true;
+      const refAk = refUrl.searchParams.get('ak') || '';
+      const refUid = verifySignedUidToken(refUrl.searchParams.get('uid') || '');
+      if (refUrl.pathname === '/api/desitv/stream') {
+        const refShieldOk = hasShield || verifyMediaTicket(refMt, ua, ipPrefix);
+        const refKeyOk = hasKey || Boolean(verifyAccessKeyToken(refAk, refUid, ua, ipPrefix));
+        if (refShieldOk && refKeyOk) return true;
       }
     } catch {
       // ignore invalid referer
     }
   }
-  return false;
+  return Boolean(hasShield && hasKey);
 }
 
 app.get('/api/desitv/stream', async (req, res) => {
@@ -2486,7 +2916,7 @@ app.get('/api/desitv/stream', async (req, res) => {
   const mt = String(req.query.mt || '').trim();
   const cookieOk = hasValidHumanShield(req) && hasSectionUnlock(req, ['desitv']);
   const ticketOk = verifyMediaTicket(mt, ua, ipPrefix, 'desitv');
-  if (!cookieOk && !ticketOk) {
+  if ((!cookieOk && !ticketOk) || !hasValidAccessKey(req)) {
     return res.status(403).type('text/plain').send(CLONE_BLOCK_MESSAGE);
   }
 

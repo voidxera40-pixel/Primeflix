@@ -24,6 +24,7 @@ import {
 import { NetMovie } from '../types';
 import { NetPlayerView } from './NetPlayerView';
 import { fetchJsonCached } from '../utils/apiCache';
+import { requestPlayWithAccessKey } from '../utils/accessKey';
 import {
   formatShortTime,
   getContinueWatchingList,
@@ -443,53 +444,64 @@ export const PrimeAnimeWorld: React.FC<PrimeAnimeWorldProps> = ({
     }
   };
 
-  const openPlayer = async (
+  const openPlayer = (
     anime: NetMovie,
     overrideSeason?: number,
     overrideEpisode?: number
   ) => {
-    const saved = getLastWatchedForShow(anime);
-    const startSeason = overrideSeason || saved?.season || anime.initialSeason || 1;
-    const startEpisode = overrideEpisode || saved?.episode || anime.initialEpisode || 1;
-    const targetMovie: NetMovie = {
-      ...anime,
-      initialSeason: startSeason,
-      initialEpisode: startEpisode,
-    };
-    const id = targetMovie.imdb_id || targetMovie.id;
-    if (!window.location.hash.toLowerCase().startsWith('#/primeanime/detail')) {
-      lastDetailRef.current = null;
-    }
-    window.history.pushState(
-      { world: 'primeanime', layer: 'watch', id },
-      '',
-      `#/primeanime/watch/${encodeURIComponent(id)}`
-    );
-    setDetailMovie(null);
-    setPlayingMovie(targetMovie);
-    try {
-      const data = await fetchDetailForAnime(targetMovie);
-      if (data?.success && data.movie) {
-        setPlayingMovie((prev) => {
-          if (!prev) return data.movie;
-          return {
-            ...prev,
-            ...data.movie,
-            videos: mergeSeasonVideos(prev.videos, data.movie.videos || []),
-            initialSeason: startSeason,
-            initialEpisode: startEpisode,
-            poster: data.movie.poster || prev.poster,
-            background: data.movie.background || prev.background,
-          };
-        });
-        if (Array.isArray(data.related) && data.related.length > 0) {
-          setDetailRelated(data.related);
+    requestPlayWithAccessKey(
+      async () => {
+        const saved = getLastWatchedForShow(anime);
+        const startSeason = overrideSeason || saved?.season || anime.initialSeason || 1;
+        const startEpisode = overrideEpisode || saved?.episode || anime.initialEpisode || 1;
+        const targetMovie: NetMovie = {
+          ...anime,
+          initialSeason: startSeason,
+          initialEpisode: startEpisode,
+        };
+        const id = targetMovie.imdb_id || targetMovie.id;
+        if (!window.location.hash.toLowerCase().startsWith('#/primeanime/detail')) {
+          lastDetailRef.current = null;
         }
-      }
-    } catch {
-      // NetPlayerView also resolves by title directly via /api/net/streams
-    }
+        window.history.pushState(
+          { world: 'primeanime', layer: 'watch', id },
+          '',
+          `#/primeanime/watch/${encodeURIComponent(id)}`
+        );
+        setDetailMovie(null);
+        setPlayingMovie(targetMovie);
+        try {
+          const data = await fetchDetailForAnime(targetMovie);
+          if (data?.success && data.movie) {
+            setPlayingMovie((prev) => {
+              if (!prev) return data.movie;
+              return {
+                ...prev,
+                ...data.movie,
+                videos: mergeSeasonVideos(prev.videos, data.movie.videos || []),
+                initialSeason: startSeason,
+                initialEpisode: startEpisode,
+                poster: data.movie.poster || prev.poster,
+                background: data.movie.background || prev.background,
+              };
+            });
+            if (Array.isArray(data.related) && data.related.length > 0) {
+              setDetailRelated(data.related);
+            }
+          }
+        } catch {
+          // NetPlayerView also resolves by title directly via /api/net/streams
+        }
+      },
+      { world: 'primeanime', title: anime.name }
+    );
   };
+
+  useEffect(() => {
+    const onExpired = () => setPlayingMovie(null);
+    window.addEventListener('pf:require-access-key', onExpired);
+    return () => window.removeEventListener('pf:require-access-key', onExpired);
+  }, []);
 
   const initialHandledRef = useRef<string | null>(null);
   useEffect(() => {

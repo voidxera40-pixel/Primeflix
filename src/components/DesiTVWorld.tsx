@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { DesiEpisode, DesiShow } from '../types';
 import { fetchJsonCached, getMediaTicket } from '../utils/apiCache';
+import { getAccessKeyToken, getUidToken, requestPlayWithAccessKey } from '../utils/accessKey';
 import {
   enterFullscreenLandscape,
   exitFullscreenLandscape,
@@ -126,17 +127,27 @@ export const DesiTVWorld: React.FC<DesiTVWorldProps> = ({ onBackToHub }) => {
     const srvType = srv?.type || 'jwplayer';
     const tokens = (ep.parts || []).filter((p) => p?.v).map((p) => p.v);
     const mt = getMediaTicket();
-    const mtPart = mt ? `&mt=${encodeURIComponent(mt)}` : '';
+    const ak = getAccessKeyToken();
+    const uid = getUidToken();
+    const authPart = `${mt ? `&mt=${encodeURIComponent(mt)}` : ''}${
+      ak ? `&ak=${encodeURIComponent(ak)}` : ''
+    }${uid ? `&uid=${encodeURIComponent(uid)}` : ''}`;
     if (tokens.length > 0) {
       return `/api/desitv/stream?v=${encodeURIComponent(tokens[0])}&parts=${encodeURIComponent(
         tokens.join(',')
-      )}&type=${encodeURIComponent(srvType)}${mtPart}`;
+      )}&type=${encodeURIComponent(srvType)}${authPart}`;
     }
     if (srv?.url) {
-      return `/api/desitv/stream?target=${encodeURIComponent(srv.url)}&type=${encodeURIComponent(srvType)}${mtPart}`;
+      return `/api/desitv/stream?target=${encodeURIComponent(srv.url)}&type=${encodeURIComponent(srvType)}${authPart}`;
     }
     return '';
   };
+
+  useEffect(() => {
+    const onExpired = () => setPlayingEp(null);
+    window.addEventListener('pf:require-access-key', onExpired);
+    return () => window.removeEventListener('pf:require-access-key', onExpired);
+  }, []);
 
   return (
     <div className="min-h-screen bg-[#08080a] text-white pb-16">
@@ -369,14 +380,19 @@ export const DesiTVWorld: React.FC<DesiTVWorldProps> = ({ onBackToHub }) => {
                         whileTap={{ scale: 0.98 }}
                         type="button"
                         onClick={() => {
-                          setActiveServerIdx(0);
-                          window.history.pushState(
-                            { world: 'desitv', layer: 'watch', id: ep.id },
-                            '',
-                            `#/desitv/watch/${encodeURIComponent(ep.id)}`
+                          requestPlayWithAccessKey(
+                            () => {
+                              setActiveServerIdx(0);
+                              window.history.pushState(
+                                { world: 'desitv', layer: 'watch', id: ep.id },
+                                '',
+                                `#/desitv/watch/${encodeURIComponent(ep.id)}`
+                              );
+                              setPlayingEp(ep);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            },
+                            { world: 'desitv', title: ep.title }
                           );
-                          setPlayingEp(ep);
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         className="group text-left rounded-xl overflow-hidden bg-[#111116] border border-white/10 hover:border-[#E50914]/60 transition cursor-pointer flex flex-col justify-between"
                       >
