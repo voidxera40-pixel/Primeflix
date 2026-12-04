@@ -232,7 +232,12 @@ export default function App() {
             text: `24-Hour Access Key (${res.keyId}) unlocked! Enjoy unlimited streaming.`,
           });
           if (initialClaim.world) {
-            setPendingSection({ target: initialClaim.world });
+            setWorld(initialClaim.world);
+            window.history.replaceState(
+              { world: initialClaim.world, fromHub: true },
+              '',
+              `#/${initialClaim.world}`
+            );
           }
           window.setTimeout(() => setKeyNotice(null), 6500);
         })
@@ -285,10 +290,14 @@ export default function App() {
         commitNavigateTo('hub', initialMovie);
         return;
       }
-      // Require section security check when clicking any world section (Netflix, PrimeAnime, etc.)
-      setPendingSection({ target, initialMovie });
+      if (!entryVerified) {
+        setPendingSection({ target, initialMovie });
+        return;
+      }
+      setPendingSection(null);
+      commitNavigateTo(target, initialMovie);
     },
-    [commitNavigateTo]
+    [commitNavigateTo, entryVerified]
   );
 
   const handleSectionVerified = useCallback(

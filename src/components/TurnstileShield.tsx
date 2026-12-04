@@ -234,6 +234,8 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
   challengeRef.current = challengeToken;
   const cfTokenRef = useRef(cfToken);
   cfTokenRef.current = cfToken;
+  const siteKeyRef = useRef(siteKey);
+  siteKeyRef.current = siteKey;
   const completingRef = useRef(false);
 
   const isSectionMode = entryVerified && pendingSection !== null;
@@ -358,6 +360,9 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
     return () => window.removeEventListener('pf:require-turnstile', handleRequire);
   }, []);
 
+  const verifyWithServerRef = useRef(verifyWithServer);
+  verifyWithServerRef.current = verifyWithServer;
+
   useEffect(() => {
     if (!isGateActive) return;
 
@@ -383,14 +388,15 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
       }
     };
 
-    const mountWidget = () => {
+    const mountWidget = (explicitSiteKey?: string) => {
       if (cancelled) return;
       const el = widgetContainerRef.current;
-      if (!el || !window.turnstile || !siteKey) return;
+      const activeKey = (explicitSiteKey || siteKeyRef.current || DEFAULT_TURNSTILE_SITE_KEY).trim();
+      if (!el || !window.turnstile || !activeKey) return;
       cleanupWidget();
 
       widgetIdRef.current = window.turnstile.render(el, {
-        sitekey: siteKey,
+        sitekey: activeKey,
         action: turnstileAction,
         theme: 'dark',
         appearance: 'always',
@@ -399,6 +405,12 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
           cfTokenRef.current = token;
           setCfToken(token);
           setErrorMsg('');
+          void verifyWithServerRef.current(
+            token,
+            sectionSnapshot,
+            entryWasPending,
+            true
+          );
         },
         'expired-callback': () => {
           cfTokenRef.current = '';
@@ -417,16 +429,16 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
       });
     };
 
-    const loadScriptAndMount = () => {
+    const loadScriptAndMount = (explicitSiteKey?: string) => {
       if (window.turnstile) {
-        mountWidget();
+        mountWidget(explicitSiteKey);
         return;
       }
       const existing = document.querySelector<HTMLScriptElement>(
         'script[data-pf-turnstile="1"]'
       );
       if (existing) {
-        existing.addEventListener('load', mountWidget, { once: true });
+        existing.addEventListener('load', () => mountWidget(explicitSiteKey), { once: true });
         return;
       }
       const script = document.createElement('script');
@@ -435,7 +447,7 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
       script.defer = true;
       script.dataset.pfTurnstile = '1';
       script.onload = () => {
-        if (!cancelled) mountWidget();
+        if (!cancelled) mountWidget(explicitSiteKey);
       };
       script.onerror = () => {
         if (cancelled) return;
@@ -459,14 +471,23 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
           );
           return;
         }
+        if (data?.verified) {
+          if (data.shieldToken) setShieldToken(String(data.shieldToken));
+          if (data.sectionToken) setSectionToken(String(data.sectionToken));
+          if (data.mediaTicket) setMediaTicket(String(data.mediaTicket));
+          completeVerification(sectionSnapshot, entryWasPending);
+          return;
+        }
+        const resolvedKey = data?.siteKey ? String(data.siteKey).trim() : siteKeyRef.current;
         if (data?.siteKey) {
-          setSiteKey(String(data.siteKey));
+          siteKeyRef.current = resolvedKey;
+          setSiteKey(resolvedKey);
         }
         if (data?.challenge) {
           setChallengeToken(String(data.challenge));
           challengeRef.current = String(data.challenge);
         }
-        loadScriptAndMount();
+        loadScriptAndMount(resolvedKey);
       })
       .catch(() => {
         if (!cancelled) {
@@ -483,7 +504,7 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
     effectiveVerifySection,
     entryVerified,
     recheckTrigger,
-    siteKey,
+    completeVerification,
   ]);
 
   if (!isGateActive) return null;
@@ -571,7 +592,11 @@ export const TurnstileShield: React.FC<TurnstileShieldProps> = ({
               {cfToken && (
                 <p className="text-xs font-medium text-emerald-400 flex items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Cloudflare Turnstile passed — tap below to continue</span>
+                  <span>
+                    {checking
+                      ? 'Cloudflare verified — entering automatically...'
+                      : 'Cloudflare Turnstile passed — tap below to continue'}
+                  </span>
                 </p>
               )}
 

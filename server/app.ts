@@ -258,22 +258,22 @@ function consumeOnce(prefix: string, value: string, ttlMs = 15 * 60_000): boolea
 
 const VALID_SECTIONS = new Set(['net', 'primeanime', 'sony', 'desitv', 'spotify', 'study']);
 
-function createHumanToken(ua: string, ipPrefix: string): string {
+function createHumanToken(ua: string): string {
   const exp = Date.now() + 8 * 3600 * 1000;
   const nonce = crypto.randomBytes(12).toString('base64url');
-  const fp = clientFingerprint(ua, ipPrefix);
+  const fp = clientUaFingerprint(ua);
   const payload = `${exp}.${nonce}.${fp}`;
   return `${payload}.${hmacSign(payload)}`;
 }
 
-function verifyHumanToken(token: string | undefined, ua: string, ipPrefix: string): boolean {
+function verifyHumanToken(token: string | undefined, ua: string): boolean {
   if (!token || token.length > 256) return false;
   const parts = token.split('.');
   if (parts.length !== 4) return false;
   const [expStr, nonce, fp, sig] = parts;
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Date.now() || !nonce || !fp) return false;
-  if (fp !== clientFingerprint(ua, ipPrefix)) return false;
+  if (fp !== clientUaFingerprint(ua)) return false;
   return hmacVerify(`${expStr}.${nonce}.${fp}`, sig);
 }
 
@@ -291,8 +291,7 @@ function setHumanCookie(res: express.Response, req: express.Request, token: stri
 
 function parseUnlockedSections(
   token: string | undefined,
-  ua: string,
-  ipPrefix: string
+  ua: string
 ): Set<string> {
   const out = new Set<string>();
   if (!token || token.length > 320) return out;
@@ -301,7 +300,7 @@ function parseUnlockedSections(
   const [expStr, listStr, fp, sig] = parts;
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Date.now() || !fp) return out;
-  if (fp !== clientFingerprint(ua, ipPrefix)) return out;
+  if (fp !== clientUaFingerprint(ua)) return out;
   if (!hmacVerify(`${expStr}.${listStr}.${fp}`, sig)) return out;
   for (const s of listStr.split(',')) {
     if (VALID_SECTIONS.has(s)) out.add(s);
@@ -309,10 +308,10 @@ function parseUnlockedSections(
   return out;
 }
 
-function createSectionToken(sections: Set<string>, ua: string, ipPrefix: string): string {
-  const exp = Date.now() + 4 * 3600 * 1000;
+function createSectionToken(sections: Set<string>, ua: string): string {
+  const exp = Date.now() + 8 * 3600 * 1000;
   const listStr = Array.from(sections).filter((s) => VALID_SECTIONS.has(s)).sort().join(',') || 'none';
-  const fp = clientFingerprint(ua, ipPrefix);
+  const fp = clientUaFingerprint(ua);
   const payload = `${exp}.${listStr}.${fp}`;
   return `${payload}.${hmacSign(payload)}`;
 }
@@ -331,10 +330,9 @@ function setSectionCookie(res: express.Response, req: express.Request, token: st
 
 function hasSectionUnlock(req: express.Request, allowedSections: string[]): boolean {
   const ua = String(req.get('user-agent') || '');
-  const ipPrefix = getClientIpPrefix(req);
   const cookies = parseCookies(req.headers.cookie);
-  const cookieSet = parseUnlockedSections(cookies.pf_sec, ua, ipPrefix);
-  const headerSet = parseUnlockedSections(String(req.get('x-prime-section') || '').trim(), ua, ipPrefix);
+  const cookieSet = parseUnlockedSections(cookies.pf_sec, ua);
+  const headerSet = parseUnlockedSections(String(req.get('x-prime-section') || '').trim(), ua);
   return allowedSections.some((sec) => cookieSet.has(sec) || headerSet.has(sec));
 }
 
@@ -401,11 +399,11 @@ function verifyAndConsumeChallenge(
   return consumeOnce('chl', nonce, 4 * 60_000);
 }
 
-function createMediaTicket(sections: Set<string>, ua: string, ipPrefix: string): string {
+function createMediaTicket(sections: Set<string>, ua: string, _ipPrefix?: string): string {
   const exp = Date.now() + 8 * 3600 * 1000;
   const nonce = crypto.randomBytes(10).toString('base64url');
   const secStr = Array.from(sections).filter((s) => VALID_SECTIONS.has(s)).sort().join(',') || 'entry';
-  const fp = clientFingerprint(ua, ipPrefix);
+  const fp = clientUaFingerprint(ua);
   const payload = `${exp}.${nonce}.${secStr}.${fp}`;
   return `${payload}.${hmacSign(payload)}`;
 }
@@ -413,7 +411,7 @@ function createMediaTicket(sections: Set<string>, ua: string, ipPrefix: string):
 function verifyMediaTicket(
   ticket: string | undefined,
   ua: string,
-  ipPrefix: string,
+  _ipPrefix: string,
   requiredSection?: string
 ): boolean {
   if (!ticket || ticket.length > 360) return false;
@@ -422,7 +420,7 @@ function verifyMediaTicket(
   const [expStr, nonce, secStr, fp, sig] = parts;
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Date.now() || !nonce || !secStr || !fp) return false;
-  if (fp !== clientFingerprint(ua, ipPrefix)) return false;
+  if (fp !== clientUaFingerprint(ua)) return false;
   if (!hmacVerify(`${expStr}.${nonce}.${secStr}.${fp}`, sig)) return false;
   if (requiredSection) {
     return secStr.split(',').includes(requiredSection);
@@ -438,11 +436,10 @@ function verifyPowNonce(challenge: string, powNonce: string): boolean {
 
 function hasValidHumanShield(req: express.Request): boolean {
   const ua = String(req.get('user-agent') || '');
-  const ipPrefix = getClientIpPrefix(req);
   const cookies = parseCookies(req.headers.cookie);
-  if (verifyHumanToken(cookies.pf_human, ua, ipPrefix)) return true;
+  if (verifyHumanToken(cookies.pf_human, ua)) return true;
   const headerToken = String(req.get('x-prime-shield') || '').trim();
-  if (verifyHumanToken(headerToken, ua, ipPrefix)) return true;
+  if (verifyHumanToken(headerToken, ua)) return true;
   return false;
 }
 
@@ -852,11 +849,26 @@ app.get('/api/security/status', (req, res) => {
     process.env.VITE_TURNSTILE_SITE_KEY ||
     '0x4AAAAAAGB3dW4ex-wgqrG7'
   ).trim();
+  const verified = hasValidHumanShield(req);
+  let shieldToken = '';
+  let sectionToken = '';
+  let mediaTicket = '';
+  if (verified) {
+    const cookies = parseCookies(req.headers.cookie);
+    shieldToken =
+      (verifyHumanToken(cookies.pf_human, ua) ? cookies.pf_human : '') ||
+      String(req.get('x-prime-shield') || '').trim();
+    const allSections = new Set<string>(VALID_SECTIONS);
+    sectionToken = createSectionToken(allSections, ua);
+    setSectionCookie(res, req, sectionToken);
+    mediaTicket = createMediaTicket(allSections, ua);
+  }
   return res.json({
     success: true,
     turnstileEnabled: Boolean(secret),
     strictTurnstile: true,
-    verified: hasValidHumanShield(req),
+    verified,
+    ...(verified ? { shieldToken, sectionToken, mediaTicket } : {}),
     siteKey,
     challenge: createHumanChallenge(ua, ipPrefix),
   });
@@ -914,7 +926,7 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
   }
 
   const powOk = verifyPowNonce(challenge, powNonce);
-  if (!powOk || !verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
+  if (!powOk || !verifyAndConsumeChallenge(challenge, ua, ipPrefix, 0)) {
     return res.status(403).json({
       success: false,
       error: 'Security challenge expired or invalid. Please retry.',
@@ -982,21 +994,20 @@ app.post('/api/security/turnstile/verify', async (req, res) => {
     }
   }
 
-  const humanToken = createHumanToken(ua, ipPrefix);
+  const humanToken = createHumanToken(ua);
   setHumanCookie(res, req, humanToken);
 
   const cookies = parseCookies(req.headers.cookie);
   const existingSections = parseUnlockedSections(
     cookies.pf_sec || String(req.get('x-prime-section') || '').trim(),
-    ua,
-    ipPrefix
+    ua
   );
-  if (requestedSection) {
-    existingSections.add(requestedSection);
+  for (const sec of VALID_SECTIONS) {
+    existingSections.add(sec);
   }
-  const sectionToken = createSectionToken(existingSections, ua, ipPrefix);
+  const sectionToken = createSectionToken(existingSections, ua);
   setSectionCookie(res, req, sectionToken);
-  const mediaTicket = createMediaTicket(existingSections, ua, ipPrefix);
+  const mediaTicket = createMediaTicket(existingSections, ua);
 
   return res.json({
     success: true,
