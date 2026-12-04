@@ -27,7 +27,7 @@ function resolveSigningSecret(): string {
     process.env.K_REVISION,
     process.env.GEMINI_API_KEY,
     process.env.TURNSTILE_SECRET_KEY,
-    process.env.AROLINKS_API_TOKEN,
+    getArolinksApiToken(),
     process.env.APP_URL,
   ].filter(Boolean);
 
@@ -179,6 +179,37 @@ function getTurnstileSecret(): string {
   return (process.env.TURNSTILE_SECRET_KEY || '').trim();
 }
 
+function getArolinksApiToken(): string {
+  const candidates = [
+    process.env.AROLINKS_API_TOKEN,
+    process.env.AROLINKS_API_KEY,
+    process.env.AROLINKS_TOKEN,
+    process.env.AROLINKS_KEY,
+    process.env.AROLINKS_API,
+    process.env.GET_KEY_API_TOKEN,
+  ];
+  for (const raw of candidates) {
+    const val = String(raw || '').trim();
+    if (!val) continue;
+    if (/^https?:\/\//i.test(val)) {
+      try {
+        const parsed = new URL(val);
+        const extracted = (
+          parsed.searchParams.get('api') ||
+          parsed.searchParams.get('token') ||
+          parsed.searchParams.get('key') ||
+          ''
+        ).trim();
+        if (extracted) return extracted;
+      } catch {
+        // fall through
+      }
+    }
+    return val;
+  }
+  return '';
+}
+
 function getClientIpPrefix(req: express.Request): string {
   const raw = String(req.ip || req.socket.remoteAddress || '').split(',')[0].trim();
   if (!raw || raw === 'unknown') return 'unk';
@@ -194,6 +225,14 @@ function clientFingerprint(ua: string, ipPrefix: string): string {
   return crypto
     .createHash('sha256')
     .update(`${ua || 'unknown'}|${ipPrefix}`)
+    .digest('hex')
+    .slice(0, 14);
+}
+
+function clientUaFingerprint(ua: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`pfua|${ua || 'unknown'}`)
     .digest('hex')
     .slice(0, 14);
 }
@@ -343,7 +382,8 @@ function createHumanChallenge(ua: string, ipPrefix: string): string {
 function verifyAndConsumeChallenge(
   challenge: string | undefined,
   ua: string,
-  ipPrefix: string
+  ipPrefix: string,
+  minAgeMs = 350
 ): boolean {
   if (!challenge || challenge.length > 256) return false;
   const parts = challenge.split('.');
@@ -355,7 +395,7 @@ function verifyAndConsumeChallenge(
   if (!Number.isFinite(issuedAt) || !Number.isFinite(exp) || exp < now || !nonce || !fp) {
     return false;
   }
-  if (now - issuedAt < 350) return false;
+  if (minAgeMs > 0 && now - issuedAt < minAgeMs) return false;
   if (fp !== clientFingerprint(ua, ipPrefix)) return false;
   if (!hmacVerify(`${issuedStr}.${expStr}.${nonce}.${fp}`, sig)) return false;
   return consumeOnce('chl', nonce, 4 * 60_000);
@@ -462,13 +502,12 @@ function getOrCreateSignedUid(
 
 function createAccessKeyToken(
   uid: string,
-  ua: string,
-  ipPrefix: string
+  ua: string
 ): { token: string; expiresAt: number; keyId: string } {
   const expiresAt = Date.now() + ACCESS_KEY_TTL_MS;
   const keyId = `PF-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const uidHash = uidHashOf(uid);
-  const fp = clientFingerprint(ua, ipPrefix);
+  const fp = clientUaFingerprint(ua);
   const payload = `${expiresAt}.${keyId}.${uidHash}.${fp}`;
   return {
     token: `${payload}.${hmacSign(`ak|${payload}`)}`,
@@ -480,8 +519,7 @@ function createAccessKeyToken(
 function verifyAccessKeyToken(
   token: string | undefined,
   uid: string,
-  ua: string,
-  ipPrefix: string
+  ua: string
 ): { expiresAt: number; keyId: string; token: string } | null {
   if (!token || token.length > 320) return null;
   const parts = token.split('.');
@@ -491,7 +529,7 @@ function verifyAccessKeyToken(
   if (!Number.isFinite(expiresAt) || expiresAt < Date.now() || !keyId || !uidHash || !fp) {
     return null;
   }
-  if (fp !== clientFingerprint(ua, ipPrefix)) return null;
+  if (fp !== clientUaFingerprint(ua)) return null;
   if (uid && uidHash !== uidHashOf(uid)) return null;
   const payload = `${expStr}.${keyId}.${uidHash}.${fp}`;
   if (!hmacVerify(`ak|${payload}`, sig)) return null;
@@ -538,23 +576,22 @@ function hasValidAccessKey(
   allowQueryParam = true
 ): { expiresAt: number; keyId: string; token: string } | null {
   const ua = String(req.get('user-agent') || '');
-  const ipPrefix = getClientIpPrefix(req);
   const cookies = parseCookies(req.headers.cookie);
   const uid =
     verifySignedUidToken(cookies.pf_uid) ||
     verifySignedUidToken(String(req.get('x-prime-uid') || '').trim()) ||
     (allowQueryParam ? verifySignedUidToken(String(req.query.uid || '').trim()) : '');
 
-  const cookieVerified = verifyAccessKeyToken(cookies.pf_access_key, uid, ua, ipPrefix);
+  const cookieVerified = verifyAccessKeyToken(cookies.pf_access_key, uid, ua);
   if (cookieVerified) return cookieVerified;
 
   const headerToken = String(req.get('x-prime-access-key') || '').trim();
-  const headerVerified = verifyAccessKeyToken(headerToken, uid, ua, ipPrefix);
+  const headerVerified = verifyAccessKeyToken(headerToken, uid, ua);
   if (headerVerified) return headerVerified;
 
   if (allowQueryParam) {
     const queryToken = String(req.query.ak || '').trim();
-    const queryVerified = verifyAccessKeyToken(queryToken, uid, ua, ipPrefix);
+    const queryVerified = verifyAccessKeyToken(queryToken, uid, ua);
     if (queryVerified) return queryVerified;
   }
 
@@ -978,7 +1015,7 @@ app.get('/api/key/status', (req, res) => {
   const ipPrefix = getClientIpPrefix(req);
   const { uidToken } = getOrCreateSignedUid(req, res);
   const active = hasValidAccessKey(req, false);
-  const arolinksConfigured = Boolean((process.env.AROLINKS_API_TOKEN || '').trim());
+  const arolinksConfigured = Boolean(getArolinksApiToken());
 
   return res.json({
     success: true,
@@ -994,12 +1031,13 @@ app.get('/api/key/status', (req, res) => {
 });
 
 app.post('/api/key/create', async (req, res) => {
-  const arolinksToken = (process.env.AROLINKS_API_TOKEN || '').trim();
+  const arolinksToken = getArolinksApiToken();
   if (!arolinksToken) {
     return res.status(503).json({
       success: false,
       missingArolinksConfig: true,
-      error: 'Get Key service is not configured yet (AROLINKS_API_TOKEN missing on server).',
+      error:
+        'Get Key service is not configured yet. Please add AROLINKS_API_TOKEN in Environment Variables and redeploy.',
     });
   }
 
@@ -1012,7 +1050,11 @@ app.post('/api/key/create', async (req, res) => {
   const ua = String(req.get('user-agent') || '');
   const ipPrefix = getClientIpPrefix(req);
 
-  if (!userInteracted || !verifyPowNonce(challenge, powNonce) || !verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
+  if (
+    !userInteracted ||
+    !verifyPowNonce(challenge, powNonce) ||
+    !verifyAndConsumeChallenge(challenge, ua, ipPrefix, 0)
+  ) {
     return res.status(403).json({
       success: false,
       error: 'Invalid or expired security challenge. Please retry.',
@@ -1030,7 +1072,7 @@ app.post('/api/key/create', async (req, res) => {
   const taskId = crypto.randomBytes(12).toString('base64url');
   const alias = `pf${crypto.randomBytes(5).toString('hex')}`;
   const uidHash = uidHashOf(uid);
-  const fp = clientFingerprint(ua, ipPrefix);
+  const fp = clientUaFingerprint(ua);
 
   const claimBase = `${issuedAt}.${exp}.${taskId}.${uidHash}.${fp}`;
   const claimToken = `${claimBase}.${hmacSign(`claim|${claimBase}`)}`;
@@ -1060,26 +1102,35 @@ app.post('/api/key/create', async (req, res) => {
         'User-Agent': BROWSER_UA,
         Accept: 'application/json, text/plain, */*',
       },
-      signal: AbortSignal.timeout(9000),
+      signal: AbortSignal.timeout(12000),
     });
     const rawBody = await arRes.text();
+    let parsed: { status?: string; shortenedUrl?: string; message?: string } | null = null;
     try {
-      const parsed = JSON.parse(rawBody) as {
+      parsed = JSON.parse(rawBody) as {
         status?: string;
         shortenedUrl?: string;
         message?: string;
       };
-      if (parsed?.status === 'success' && parsed?.shortenedUrl && /^https?:\/\//i.test(parsed.shortenedUrl)) {
-        return parsed.shortenedUrl.trim();
-      }
-      throw new Error(parsed?.message || 'Arolinks failed to shorten key URL');
-    } catch (err) {
-      const trimmed = rawBody.trim();
-      if (/^https?:\/\/\S+/i.test(trimmed)) {
-        return trimmed;
-      }
-      throw err instanceof Error ? err : new Error('Arolinks response invalid');
+    } catch {
+      parsed = null;
     }
+    if (
+      parsed?.status === 'success' &&
+      parsed?.shortenedUrl &&
+      /^https?:\/\//i.test(parsed.shortenedUrl)
+    ) {
+      return parsed.shortenedUrl.trim();
+    }
+    const trimmed = rawBody.trim();
+    if (/^https?:\/\/\S+/i.test(trimmed)) {
+      return trimmed;
+    }
+    const safeMsg =
+      parsed?.message && !String(parsed.message).includes(arolinksToken)
+        ? String(parsed.message).slice(0, 140)
+        : `Arolinks API error (HTTP ${arRes.status})`;
+    throw new Error(safeMsg);
   };
 
   try {
@@ -1098,10 +1149,13 @@ app.post('/api/key/create', async (req, res) => {
       uidToken,
       taskId,
     });
-  } catch {
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : '';
     return res.status(502).json({
       success: false,
-      error: 'Could not generate key task link right now. Please try again in a moment.',
+      error: reason
+        ? `Key link error: ${reason}`
+        : 'Could not generate key task link right now. Please try again in a moment.',
     });
   }
 });
@@ -1114,7 +1168,10 @@ app.post('/api/key/claim', (req, res) => {
   const ua = String(req.get('user-agent') || '');
   const ipPrefix = getClientIpPrefix(req);
 
-  if (!verifyPowNonce(challenge, powNonce) || !verifyAndConsumeChallenge(challenge, ua, ipPrefix)) {
+  if (
+    !verifyPowNonce(challenge, powNonce) ||
+    !verifyAndConsumeChallenge(challenge, ua, ipPrefix, 0)
+  ) {
     return res.status(403).json({
       success: false,
       error: 'Security challenge invalid or expired. Please try again.',
@@ -1151,7 +1208,7 @@ app.post('/api/key/claim', (req, res) => {
     });
   }
 
-  if (claimFp !== clientFingerprint(ua, ipPrefix)) {
+  if (claimFp !== clientUaFingerprint(ua)) {
     return res.status(403).json({
       success: false,
       error: 'Key links cannot be shared across devices or browsers. Generate your own key.',
@@ -1215,7 +1272,7 @@ app.post('/api/key/claim', (req, res) => {
     });
   }
 
-  const accessKey = createAccessKeyToken(uid, ua, ipPrefix);
+  const accessKey = createAccessKeyToken(uid, ua);
   setAccessKeyCookie(res, req, accessKey.token);
   clearPendingKeyCookie(res, req);
 
@@ -2900,7 +2957,7 @@ function hasDesiMediaAuthorization(req: express.Request): boolean {
       const refUid = verifySignedUidToken(refUrl.searchParams.get('uid') || '');
       if (refUrl.pathname === '/api/desitv/stream') {
         const refShieldOk = hasShield || verifyMediaTicket(refMt, ua, ipPrefix);
-        const refKeyOk = hasKey || Boolean(verifyAccessKeyToken(refAk, refUid, ua, ipPrefix));
+        const refKeyOk = hasKey || Boolean(verifyAccessKeyToken(refAk, refUid, ua));
         if (refShieldOk && refKeyOk) return true;
       }
     } catch {
